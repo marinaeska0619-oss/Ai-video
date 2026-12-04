@@ -49,18 +49,23 @@ if not exist ".venv_build\Scripts\python.exe" (
         pause
         exit /b 1
     )
+    ".venv_build\Scripts\python.exe" -m pip install --upgrade pip >nul
 )
 
-echo [2/3] Установка и проверка пакетов ^(faster-whisper, edge-tts, opencv, pyinstaller^)...
-".venv_build\Scripts\python.exe" -m pip install --upgrade pip >nul
-".venv_build\Scripts\python.exe" -m pip install -r requirements.txt "pyinstaller>=6.0" certifi
+".venv_build\Scripts\python.exe" -c "import faster_whisper, edge_tts, cv2, numpy, PIL, certifi, PyInstaller" >nul 2>&1
 if !errorlevel! neq 0 (
-    echo [ОШИБКА] Ошибка установки зависимостей через pip. Проверьте интернет.
-    pause
-    exit /b 1
+    echo [2/3] Установка пакетов ^(faster-whisper, edge-tts, opencv, pyinstaller^)...
+    ".venv_build\Scripts\python.exe" -m pip install -r requirements.txt "pyinstaller>=6.0" certifi
+    if !errorlevel! neq 0 (
+        echo [ОШИБКА] Ошибка установки зависимостей через pip. Проверьте интернет.
+        pause
+        exit /b 1
+    )
+) else (
+    echo [2/3] Все необходимые библиотеки уже установлены.
 )
 
-echo [3/3] Запуск сборки montage.exe ^(с автозагрузкой портативного FFmpeg^)...
+echo [3/3] Запуск сборки montage.exe...
 ".venv_build\Scripts\python.exe" build_exe.py --skip-pip %*
 set "EXIT_CODE=!errorlevel!"
 

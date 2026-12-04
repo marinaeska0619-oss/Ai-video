@@ -19,11 +19,17 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".mts"}
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 VALID_TRANSITIONS = ("fade", "dissolve", "slideleft", "circleopen", "zoomin")
-ASPECT_RATIOS: Dict[str, Tuple[int, int]] = {
-    "16:9": (16, 9),
-    "9:16": (9, 16),
-    "1:1": (1, 1),
-    "4:5": (4, 5),
+ASPECT_RATIOS: Dict[str, Tuple[float, float]] = {
+    "16:9": (16.0, 9.0),
+    "9:16": (9.0, 16.0),
+    "1:1": (1.0, 1.0),
+    "4:5": (4.0, 5.0),
+    "4:3": (4.0, 3.0),
+    "3:4": (3.0, 4.0),
+    "21:9": (21.0, 9.0),
+    "16:10": (16.0, 10.0),
+    "19:9": (19.0, 9.0),
+    "9:19": (9.0, 19.0),
 }
 
 
@@ -93,11 +99,34 @@ def round_even(value: float) -> int:
     return n if n % 2 == 0 else n + 1
 
 
+def normalize_aspect_string(aspect: str) -> str:
+    """Нормализует запись соотношения сторон (например '19/9', '16x9', '16;9' -> '19:9', '16:9')."""
+    cleaned = aspect.strip().lower().replace(",", ".")
+    cleaned = re.sub(r"\s+", "", cleaned)
+    for sep in ("/", ";", "x", "х", "*"):
+        cleaned = cleaned.replace(sep, ":")
+    return cleaned
+
+
+def parse_aspect_ratio(aspect: str) -> Tuple[float, float]:
+    """Разбирает соотношение сторон Ш:В (стандартные пресеты и произвольные, например 19:9 или 21:9)."""
+    norm = normalize_aspect_string(aspect)
+    if norm in ASPECT_RATIOS:
+        return ASPECT_RATIOS[norm]
+    match = re.fullmatch(r"(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)", norm)
+    if match:
+        aw, ah = float(match.group(1)), float(match.group(2))
+        if aw > 0 and ah > 0 and 0.2 <= (aw / ah) <= 5.0:
+            return aw, ah
+    raise MontageError(
+        f"Неподдерживаемое соотношение сторон: '{aspect}'. "
+        "Укажите формат вида Ш:В, например: 16:9, 9:16, 1:1, 4:5, 4:3, 19:9, 21:9."
+    )
+
+
 def resolve_dimensions(aspect: str, base_height: int) -> Tuple[int, int]:
     """Вычисляет чётные (width, height) по соотношению сторон и базовому разрешению (720/1080)."""
-    if aspect not in ASPECT_RATIOS:
-        raise MontageError(f"Неподдерживаемое соотношение сторон: {aspect}")
-    aw, ah = ASPECT_RATIOS[aspect]
+    aw, ah = parse_aspect_ratio(aspect)
     if aw >= ah:
         h = round_even(base_height)
         w = round_even(base_height * aw / ah)

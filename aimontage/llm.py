@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Optional
 
-from .utils import log_info, log_warn
+from .utils import get_resource_roots, log_info, log_warn
 
 PROMPT_1_ASSEMBLE_ORDER = (
     "Ты — опытный режиссёр монтажа. Получив список медиафайлов с метаданными, "
@@ -34,8 +36,64 @@ PROMPT_3_SCRIPT_GEN = (
 )
 
 
+_ENV_LOADED = False
+
+
+def get_config_env_path() -> Path:
+    """Возвращает путь к файлу aimontage.env рядом с montage.exe или в корне проекта."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "aimontage.env"
+    return Path(__file__).resolve().parent.parent / "aimontage.env"
+
+
+def _load_local_env() -> None:
+    """Подгружает переменные OPENAI_* из aimontage.env / .env (удобно для Windows .exe без консоли)."""
+    global _ENV_LOADED
+    if _ENV_LOADED:
+        return
+    _ENV_LOADED = True
+
+    search_dirs = [Path.cwd(), *get_resource_roots()]
+    for folder in search_dirs:
+        for fname in ("aimontage.env", ".env"):
+            env_file = folder / fname
+            if not env_file.is_file():
+                continue
+            try:
+                for raw_line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, val = line.split("=", 1)
+                    k = key.strip()
+                    v = val.strip().strip('"').strip("'")
+                    if k in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL") and v and not os.environ.get(k):
+                        os.environ[k] = v
+            except Exception:
+                pass
+
+
+def save_llm_config(api_key: str, base_url: str = "", model: str = "") -> Path:
+    """Сохраняет настройки OpenAI-совместимого API в aimontage.env и применяет их в текущем процессе."""
+    cfg_path = get_config_env_path()
+    lines = [f"OPENAI_API_KEY={api_key.strip()}"]
+    if base_url.strip():
+        lines.append(f"OPENAI_BASE_URL={base_url.strip()}")
+    if model.strip():
+        lines.append(f"OPENAI_MODEL={model.strip()}")
+    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    os.environ["OPENAI_API_KEY"] = api_key.strip()
+    if base_url.strip():
+        os.environ["OPENAI_BASE_URL"] = base_url.strip()
+    if model.strip():
+        os.environ["OPENAI_MODEL"] = model.strip()
+    return cfg_path
+
+
 def is_llm_configured() -> bool:
     """Проверяет, задан ли API-ключ для вызова внешней языковой модели."""
+    _load_local_env()
     return bool(os.environ.get("OPENAI_API_KEY", "").strip())
 
 
@@ -68,6 +126,7 @@ def chat_json(
     Отправляет запрос в OpenAI-совместимый /chat/completions и возвращает распарсенный JSON.
     При отсутствии OPENAI_API_KEY или любой сетевой/парсинговой ошибке возвращает None.
     """
+    _load_local_env()
     api_key = os.environ.get("OPENAI_API_KEY", "").strip()
     if not api_key:
         return None

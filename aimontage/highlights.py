@@ -376,7 +376,7 @@ def run_highlights(args: argparse.Namespace) -> List[Path]:
 
             face_pos = None
             framing_mode = "fill"
-            if aspect == "9:16":
+            if out_h > out_w:
                 log_info(f"[{idx}/{len(selected)}] Поиск лица (Haar cascade) на {_fmt_mmss(cand.start)}–{_fmt_mmss(cand.end)}...")
                 face_pos = detect_face_center(video_path, cand.start, cand.end)
                 if face_pos is not None:

@@ -8,16 +8,33 @@ import multiprocessing
 import os
 import sys
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
 
 from aimontage.assemble import run_assemble
 from aimontage.clean import run_clean
 from aimontage.generate import run_generate
 from aimontage.highlights import run_highlights
-from aimontage.utils import MontageError, ensure_ffmpeg, log_error, log_info
+from aimontage.llm import is_llm_configured, save_llm_config
+from aimontage.utils import (
+    MontageError,
+    ensure_ffmpeg,
+    log_error,
+    log_info,
+    normalize_aspect_string,
+    parse_aspect_ratio,
+    resolve_dimensions,
+    round_even,
+)
 
 TRANSITION_CHOICES = ("fade", "dissolve", "slideleft", "circleopen", "zoomin", "random", "none")
-ASPECT_CHOICES = ("16:9", "9:16", "1:1", "4:5")
+ASPECT_SHORTCUTS: Dict[str, str] = {
+    "1": "9:16",
+    "2": "16:9",
+    "3": "1:1",
+    "4": "4:5",
+    "5": "4:3",
+    "6": "21:9",
+}
 
 
 def _configure_runtime_env() -> None:
@@ -52,20 +69,42 @@ def _configure_runtime_env() -> None:
             pass
 
 
+def _validate_aspect_arg(value: str) -> str:
+    """Валидатор аргумента --aspect: принимает любые корректные пропорции Ш:В (16:9, 9:16, 19:9, 4:3, 21:9...)."""
+    try:
+        norm = normalize_aspect_string(value)
+        parse_aspect_ratio(norm)
+        return norm
+    except MontageError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _validate_height_arg(value: str) -> int:
+    """Валидатор аргумента --height (например 720, 1080, 1440)."""
+    try:
+        h = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Ожидалось целое число пикселей, получено: '{value}'") from exc
+    if not (240 <= h <= 2160):
+        raise argparse.ArgumentTypeError("Разрешение --height должно быть в диапазоне от 240 до 2160 (например 720 или 1080).")
+    return round_even(h)
+
+
 def _add_common_output_args(parser: argparse.ArgumentParser, default_aspect: str = "16:9") -> None:
     """Добавляет общие флаги формата кадра и частоты кадров во все подкоманды."""
     parser.add_argument(
         "--aspect",
-        choices=ASPECT_CHOICES,
+        type=_validate_aspect_arg,
         default=default_aspect,
-        help=f"Соотношение сторон кадра (по умолчанию: {default_aspect})",
+        metavar="Ш:В",
+        help=f"Соотношение сторон кадра, например 16:9, 9:16, 1:1, 4:5, 4:3, 19:9, 21:9 (по умолчанию: {default_aspect})",
     )
     parser.add_argument(
         "--height",
-        type=int,
-        choices=(720, 1080),
+        type=_validate_height_arg,
         default=1080,
-        help="Базовое разрешение кадра: 720 или 1080 (по умолчанию: 1080)",
+        metavar="PX",
+        help="Базовое разрешение кадра, например 720 или 1080 (по умолчанию: 1080)",
     )
     parser.add_argument(
         "--fps",
@@ -203,6 +242,67 @@ def _prompt(label: str, default: str = "") -> str:
     return cleaned if cleaned else default
 
 
+def _prompt_existing_path(label: str, allow_empty: bool = False, must_be_file: bool = False) -> str:
+    """Читает путь к файлу/папке с немедленной проверкой существования и возможностью повторить ввод."""
+    while True:
+        val = _prompt(label, "")
+        if not val:
+            if allow_empty:
+                return ""
+            print("    [!] Путь не может быть пустым. Перетащите файл/папку в окно или введите путь.")
+            continue
+        p = Path(val)
+        if must_be_file and not p.is_file():
+            print(f"    [!] Файл не найден: {p} — проверьте путь и попробуйте снова.")
+            continue
+        if not must_be_file and not p.exists():
+            print(f"    [!] Путь не найден: {p} — проверьте путь и попробуйте снова.")
+            continue
+        return val
+
+
+def _prompt_int(label: str, default: int, min_val: int = 1) -> str:
+    """Читает целое число >= min_val с защитой от опечаток."""
+    while True:
+        raw = _prompt(label, str(default))
+        try:
+            n = int(raw)
+            if n >= min_val:
+                return str(n)
+        except ValueError:
+            pass
+        print(f"    [!] Введите целое число не меньше {min_val}.")
+
+
+def _prompt_aspect(default: str = "9:16", base_height: int = 1080) -> str:
+    """Читает соотношение сторон по цифре пресета (1..6) или в формате Ш:В (включая 19:9, 21:9, 4:3)."""
+    hint = "1=9:16, 2=16:9, 3=1:1, 4=4:5, 5=4:3, 6=21:9 или свой Ш:В"
+    while True:
+        raw = _prompt(f"Формат кадра ({hint})", default)
+        mapped = ASPECT_SHORTCUTS.get(raw, raw)
+        try:
+            norm = normalize_aspect_string(mapped)
+            w, h = resolve_dimensions(norm, base_height)
+            print(f"    -> Выбран формат {norm} ({w}x{h})")
+            return norm
+        except MontageError as exc:
+            print(f"    [!] {exc}")
+
+
+def _prompt_choice(label: str, options: Sequence[str], default: str) -> str:
+    """Выбор из списка по номеру (1, 2...) или названию с защитой от опечаток."""
+    numbered = ", ".join(f"{i}={opt}" for i, opt in enumerate(options, 1))
+    while True:
+        raw = _prompt(f"{label} ({numbered})", default).lower()
+        if raw in options:
+            return raw
+        if raw.isdigit():
+            idx = int(raw) - 1
+            if 0 <= idx < len(options):
+                return options[idx]
+        print(f"    [!] Выберите один из вариантов: {', '.join(options)} (или цифру 1–{len(options)}).")
+
+
 def _prompt_yes_no(label: str, default_yes: bool = True) -> bool:
     """Читает ответ да/нет из консоли."""
     hint = "Д/н" if default_yes else "д/Н"
@@ -212,82 +312,130 @@ def _prompt_yes_no(label: str, default_yes: bool = True) -> bool:
     return ans in ("y", "yes", "д", "да", "1", "+")
 
 
+def _configure_llm_interactive() -> None:
+    """Интерактивная настройка OpenAI-совместимого API-ключа (сохраняется в aimontage.env)."""
+    print("\n  --- Настройка внешней ИИ-модели (необязательно) ---")
+    print("  Поддерживаются: OpenAI, OpenRouter, DeepSeek, Groq, локальный Ollama.")
+    api_key = _prompt("API-ключ (OPENAI_API_KEY, или Enter для отмены)", "")
+    if not api_key:
+        print("  Настройка отменена.\n")
+        return
+    base_url = _prompt("Базовый URL API", "https://api.openai.com/v1")
+    model = _prompt("Имя модели", "gpt-4o-mini")
+    cfg_path = save_llm_config(api_key=api_key, base_url=base_url, model=model)
+    log_info(f"Настройки ИИ сохранены в {cfg_path}")
+
+
 def _build_interactive_argv() -> Optional[List[str]]:
     """Интерактивный мастер выбора режима (при запуске .exe двойным кликом или с флагом --menu)."""
-    print("=" * 64)
-    print("  AI Montage — Консольный ИИ-видеоредактор")
-    print("=" * 64)
-    print("  Выберите режим работы:")
-    print("    1) assemble   — Автосклейка папки с видео и фото")
-    print("    2) highlights — Нарезка лучших моментов (Shorts / Reels)")
-    print("    3) clean      — Удаление пауз, слов-паразитов и субтитры")
-    print("    4) generate   — Генерация ролика по теме или сценарию")
-    print("    0) Выход / показать полную справку CLI")
-    print("-" * 64)
+    while True:
+        llm_status = "подключён" if is_llm_configured() else "не задан (работают эвристики/шаблоны)"
+        print("\n" + "=" * 66)
+        print("  AI Montage — Консольный ИИ-видеоредактор")
+        print(f"  Статус внешнего LLM API: {llm_status}")
+        print("=" * 66)
+        print("  Выберите действие:")
+        print("    1) assemble   — Автосклейка папки с видео и фото")
+        print("    2) highlights — Нарезка лучших моментов (Shorts / Reels)")
+        print("    3) clean      — Удаление пауз, слов-паразитов и субтитры")
+        print("    4) generate   — Генерация ролика по теме или сценарию")
+        print("    5) Настроить API-ключ ИИ (OpenAI / DeepSeek / OpenRouter / Groq)")
+        print("    0) Выход / показать полную справку CLI")
+        print("-" * 66)
 
-    choice = input("  Ваш выбор [1-4, 0]: ").strip()
-    if choice == "1":
-        src = _prompt("Папка с видео/фото (можно перетащить сюда мышкой)")
-        if not src:
-            raise MontageError("Не указан путь к входной папке или файлу.")
-        out = _prompt("Выходной файл", "assembled.mp4")
-        music = _prompt("Музыкальный файл (Enter — без музыки)", "")
-        title = _prompt("Вступительный титр (Enter — пропустить)", "")
-        aspect = _prompt("Формат кадра (16:9 / 9:16 / 1:1 / 4:5)", "16:9")
-        cmd = ["assemble", src, "-o", out, "--smart", "--transition", "random", "--aspect", aspect]
-        if music:
-            cmd.extend(["--music", music, "--beat-sync"])
-        if title:
-            cmd.extend(["--title", title])
-        return cmd
+        choice = input("  Ваш выбор [1-5, 0]: ").strip()
+        if choice == "5":
+            _configure_llm_interactive()
+            continue
 
-    if choice == "2":
-        src = _prompt("Путь к длинному видео (стрим / лекция / подкаст)")
-        if not src:
-            raise MontageError("Не указан путь к входному видео.")
-        out_dir = _prompt("Папка для сохранения клипов", "highlights_out")
-        count = _prompt("Сколько клипов нарезать", "3")
-        vertical = _prompt_yes_no("Сделать вертикальными 9:16 (под Shorts/Reels)?", True)
-        captions = _prompt_yes_no("Вшить динамические субтитры с подсветкой слова?", True)
-        keywords = _prompt("Ключевые слова через запятую (Enter — авто)", "")
-        cmd = ["highlights", src, "-o", out_dir, "--count", count, "--reel"]
-        if vertical:
-            cmd.append("--vertical")
-        if captions:
-            cmd.append("--captions")
-        if keywords:
-            cmd.extend(["--keywords", keywords])
-        return cmd
+        if choice == "1":
+            src = _prompt_existing_path("Папка с видео/фото (можно перетащить сюда мышкой)")
+            out = _prompt("Выходной файл", "assembled.mp4")
+            music = _prompt_existing_path("Музыкальный файл (Enter — без музыки)", allow_empty=True, must_be_file=True)
+            title = _prompt("Вступительный титр (Enter — пропустить)", "")
+            aspect = _prompt_aspect("16:9")
+            cmd = ["assemble", src, "-o", out, "--smart", "--transition", "random", "--aspect", aspect]
+            if music:
+                cmd.extend(["--music", music, "--beat-sync"])
+            if title:
+                cmd.extend(["--title", title])
+            return cmd
 
-    if choice == "3":
-        src = _prompt("Путь к видео с речью")
-        if not src:
-            raise MontageError("Не указан путь к входному видео.")
-        out = _prompt("Выходной файл", "cleaned.mp4")
-        fillers = _prompt_yes_no("Вырезать слова-паразиты (эээ, хм, эм, um, uh)?", True)
-        style = _prompt("Стиль субтитров (classic / shorts)", "classic")
-        cmd = ["clean", src, "-o", out, "--caption-style", style]
-        if fillers:
-            cmd.append("--remove-fillers")
-        return cmd
+        if choice == "2":
+            src = _prompt_existing_path("Путь к длинному видео (стрим / лекция / подкаст)", must_be_file=True)
+            out_dir = _prompt("Папка для сохранения клипов", "highlights_out")
+            count = _prompt_int("Сколько клипов нарезать", 3, min_val=1)
+            vertical = _prompt_yes_no("Сделать вертикальными 9:16 (под Shorts/Reels)?", True)
+            captions = _prompt_yes_no("Вшить динамические субтитры с подсветкой слова?", True)
+            keywords = _prompt("Ключевые слова через запятую (Enter — авто)", "")
+            cmd = ["highlights", src, "-o", out_dir, "--count", count, "--reel"]
+            if vertical:
+                cmd.append("--vertical")
+            else:
+                cmd.extend(["--aspect", _prompt_aspect("16:9")])
+            if captions:
+                cmd.append("--captions")
+            if keywords:
+                cmd.extend(["--keywords", keywords])
+            return cmd
 
-    if choice == "4":
-        mode_src = _prompt("Введите тему ролика ИЛИ путь к .txt файлу сценария")
-        if not mode_src:
-            raise MontageError("Не указана тема или файл сценария.")
-        out = _prompt("Выходной файл", "generated.mp4")
-        aspect = _prompt("Формат кадра (9:16 / 16:9 / 1:1 / 4:5)", "9:16")
-        music = _prompt("Фоновая музыка (Enter — без музыки)", "")
-        if Path(mode_src).is_file():
-            cmd = ["generate", "--script", mode_src, "-o", out, "--aspect", aspect]
-        else:
-            scenes = _prompt("Количество сцен", "5")
-            cmd = ["generate", "--topic", mode_src, "--scenes", scenes, "-o", out, "--aspect", aspect]
-        if music:
-            cmd.extend(["--music", music])
-        return cmd
+        if choice == "3":
+            src = _prompt_existing_path("Путь к видео с речью", must_be_file=True)
+            out = _prompt("Выходной файл", "cleaned.mp4")
+            fillers = _prompt_yes_no("Вырезать слова-паразиты (эээ, хм, эм, um, uh)?", True)
+            style = _prompt_choice("Стиль субтитров", ("classic", "shorts"), "classic")
+            aspect = _prompt_aspect("16:9")
+            cmd = ["clean", src, "-o", out, "--caption-style", style, "--aspect", aspect]
+            if fillers:
+                cmd.append("--remove-fillers")
+            return cmd
 
-    return None
+        if choice == "4":
+            while True:
+                mode_src = _prompt("Введите тему ролика ИЛИ путь к .txt файлу сценария")
+                if mode_src:
+                    break
+                print("    [!] Введите тему ролика (например: CS2 и её регистрация урона) или путь к файлу .txt.")
+            out = _prompt("Выходной файл", "generated.mp4")
+            aspect = _prompt_aspect("9:16")
+            images = _prompt_existing_path("Папка со своими картинками/скриншотами (Enter — авто-фон)", allow_empty=True)
+            music = _prompt_existing_path("Фоновая музыка (Enter — без музыки)", allow_empty=True, must_be_file=True)
+            if Path(mode_src).is_file():
+                cmd = ["generate", "--script", mode_src, "-o", out, "--aspect", aspect]
+            else:
+                scenes = _prompt_int("Количество сцен", 5, min_val=1)
+                cmd = ["generate", "--topic", mode_src, "--scenes", scenes, "-o", out, "--aspect", aspect]
+            if images:
+                cmd.extend(["--images", images])
+            if music:
+                cmd.extend(["--music", music])
+            return cmd
+
+        if choice in ("0", "", "q", "exit", "выход"):
+            return None
+
+        print("    [!] Введите цифру от 0 до 5.")
+
+
+def _execute_parsed_args(args: argparse.Namespace) -> None:
+    """Выполняет выбранную подкоманду после парсинга аргументов."""
+    ensure_ffmpeg()
+    if args.command == "assemble":
+        run_assemble(args)
+    elif args.command == "highlights":
+        if args.count < 1:
+            raise MontageError("Параметр --count должен быть не меньше 1.")
+        if args.min_len <= 0 or args.max_len < args.min_len:
+            raise MontageError("Некорректный диапазон длительности: проверьте --min-len и --max-len.")
+        run_highlights(args)
+    elif args.command == "clean":
+        if args.min_silence <= 0 or args.pad < 0 or args.punch_in < 0:
+            raise MontageError("Параметры --min-silence, --pad и --punch-in должны быть неотрицательными.")
+        run_clean(args)
+    elif args.command == "generate":
+        if args.scenes < 1:
+            raise MontageError("Количество сцен --scenes должно быть не меньше 1.")
+        run_generate(args)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -301,36 +449,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if use_menu:
-            built_argv = _build_interactive_argv()
-            if built_argv is None:
-                parser.print_help()
-                return 0
-            log_info(f"Запуск команды: {' '.join(built_argv)}")
-            args = parser.parse_args(built_argv)
+            while True:
+                built_argv = _build_interactive_argv()
+                if built_argv is None:
+                    parser.print_help()
+                    return 0
+                log_info(f"Запуск команды: {' '.join(built_argv)}")
+                try:
+                    args = parser.parse_args(built_argv)
+                    _execute_parsed_args(args)
+                except MontageError as exc:
+                    log_error(str(exc))
+                except SystemExit:
+                    pass
+                if not sys.stdin.isatty() or not _prompt_yes_no("\nВыполнить ещё одну задачу?", False):
+                    return 0
         else:
             args = parser.parse_args(raw_argv)
             if not args.command:
                 parser.print_help()
                 print("\nПодсказка: для пошагового меню запустите с флагом --menu")
                 return 2
-
-        ensure_ffmpeg()
-        if args.command == "assemble":
-            run_assemble(args)
-        elif args.command == "highlights":
-            if args.count < 1:
-                raise MontageError("Параметр --count должен быть не меньше 1.")
-            if args.min_len <= 0 or args.max_len < args.min_len:
-                raise MontageError("Некорректный диапазон длительности: проверьте --min-len и --max-len.")
-            run_highlights(args)
-        elif args.command == "clean":
-            if args.min_silence <= 0 or args.pad < 0 or args.punch_in < 0:
-                raise MontageError("Параметры --min-silence, --pad и --punch-in должны быть неотрицательными.")
-            run_clean(args)
-        elif args.command == "generate":
-            if args.scenes < 1:
-                raise MontageError("Количество сцен --scenes должно быть не меньше 1.")
-            run_generate(args)
+            _execute_parsed_args(args)
         return 0
     except MontageError as exc:
         log_error(str(exc))
