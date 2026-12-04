@@ -313,17 +313,21 @@ def _prompt_yes_no(label: str, default_yes: bool = True) -> bool:
 
 
 def _configure_llm_interactive() -> None:
-    """Интерактивная настройка OpenAI-совместимого API-ключа (сохраняется в aimontage.env)."""
-    print("\n  --- Настройка внешней ИИ-модели (необязательно) ---")
+    """Интерактивная настройка OpenAI-совместимого API-ключа и прокси (сохраняется в aimontage.env)."""
+    print("\n  --- Настройка внешней ИИ-модели и сети (необязательно) ---")
     print("  Поддерживаются: OpenAI, OpenRouter, DeepSeek, Groq, локальный Ollama.")
-    api_key = _prompt("API-ключ (OPENAI_API_KEY, или Enter для отмены)", "")
-    if not api_key:
-        print("  Настройка отменена.\n")
+    api_key = _prompt("API-ключ (OPENAI_API_KEY, или Enter чтобы пропустить)", "")
+    base_url = ""
+    model = ""
+    if api_key:
+        base_url = _prompt("Базовый URL API", "https://api.openai.com/v1")
+        model = _prompt("Имя модели", "gpt-4o-mini")
+    proxy = _prompt("HTTP-прокси для обхода блокировок (например http://127.0.0.1:2080, Enter — без прокси)", "")
+    if not api_key and not proxy:
+        print("  Изменения не вносились.\n")
         return
-    base_url = _prompt("Базовый URL API", "https://api.openai.com/v1")
-    model = _prompt("Имя модели", "gpt-4o-mini")
-    cfg_path = save_llm_config(api_key=api_key, base_url=base_url, model=model)
-    log_info(f"Настройки ИИ сохранены в {cfg_path}")
+    cfg_path = save_llm_config(api_key=api_key, base_url=base_url, model=model, proxy=proxy)
+    log_info(f"Настройки сохранены в {cfg_path}")
 
 
 def _build_interactive_argv() -> Optional[List[str]]:

@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from .utils import get_resource_roots, log_info, log_warn
 
@@ -47,12 +48,13 @@ def get_config_env_path() -> Path:
 
 
 def _load_local_env() -> None:
-    """Подгружает переменные OPENAI_* из aimontage.env / .env (удобно для Windows .exe без консоли)."""
+    """Подгружает переменные OPENAI_* и AIMONTAGE_PROXY из aimontage.env / .env."""
     global _ENV_LOADED
     if _ENV_LOADED:
         return
     _ENV_LOADED = True
 
+    allowed_keys = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "AIMONTAGE_PROXY")
     search_dirs = [Path.cwd(), *get_resource_roots()]
     for folder in search_dirs:
         for fname in ("aimontage.env", ".env"):
@@ -67,27 +69,37 @@ def _load_local_env() -> None:
                     key, val = line.split("=", 1)
                     k = key.strip()
                     v = val.strip().strip('"').strip("'")
-                    if k in ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL") and v and not os.environ.get(k):
+                    if k in allowed_keys and v and not os.environ.get(k):
                         os.environ[k] = v
             except Exception:
                 pass
 
 
-def save_llm_config(api_key: str, base_url: str = "", model: str = "") -> Path:
-    """Сохраняет настройки OpenAI-совместимого API в aimontage.env и применяет их в текущем процессе."""
+def save_llm_config(api_key: str = "", base_url: str = "", model: str = "", proxy: str = "") -> Path:
+    """Сохраняет настройки OpenAI-совместимого API и прокси в aimontage.env и применяет их."""
+    _load_local_env()
     cfg_path = get_config_env_path()
-    lines = [f"OPENAI_API_KEY={api_key.strip()}"]
-    if base_url.strip():
-        lines.append(f"OPENAI_BASE_URL={base_url.strip()}")
-    if model.strip():
-        lines.append(f"OPENAI_MODEL={model.strip()}")
-    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    os.environ["OPENAI_API_KEY"] = api_key.strip()
-    if base_url.strip():
-        os.environ["OPENAI_BASE_URL"] = base_url.strip()
-    if model.strip():
-        os.environ["OPENAI_MODEL"] = model.strip()
+    eff_key = api_key.strip() or os.environ.get("OPENAI_API_KEY", "").strip()
+    eff_url = base_url.strip() or os.environ.get("OPENAI_BASE_URL", "").strip()
+    eff_model = model.strip() or os.environ.get("OPENAI_MODEL", "").strip()
+    eff_proxy = proxy.strip() if proxy != "" else os.environ.get("AIMONTAGE_PROXY", "").strip()
+
+    lines: List[str] = []
+    if eff_key:
+        lines.append(f"OPENAI_API_KEY={eff_key}")
+        os.environ["OPENAI_API_KEY"] = eff_key
+    if eff_url:
+        lines.append(f"OPENAI_BASE_URL={eff_url}")
+        os.environ["OPENAI_BASE_URL"] = eff_url
+    if eff_model:
+        lines.append(f"OPENAI_MODEL={eff_model}")
+        os.environ["OPENAI_MODEL"] = eff_model
+    if eff_proxy:
+        lines.append(f"AIMONTAGE_PROXY={eff_proxy}")
+        os.environ["AIMONTAGE_PROXY"] = eff_proxy
+
+    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return cfg_path
 
 
@@ -161,8 +173,32 @@ def chat_json(
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                resp_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            proxy = os.environ.get("AIMONTAGE_PROXY", "").strip()
+            resp_data = None
+            for tls_12 in (False, True):
+                ctx = ssl.create_default_context()
+                ctx.options |= getattr(ssl, "OP_NO_TICKET", 0)
+                if tls_12:
+                    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                    ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+                handlers: List[Any] = [urllib.request.HTTPSHandler(context=ctx)]
+                if proxy and proxy.lower().startswith(("http://", "https://")):
+                    handlers.insert(0, urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+                opener = urllib.request.build_opener(*handlers)
+                try:
+                    with opener.open(req, timeout=timeout) as resp:
+                        resp_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    break
+                except urllib.error.URLError as u_exc:
+                    if not tls_12 and isinstance(getattr(u_exc, "reason", None), ssl.SSLError):
+                        continue
+                    raise
+                except ssl.SSLError:
+                    if not tls_12:
+                        continue
+                    raise
+            if resp_data is None:
+                return None
             content = resp_data["choices"][0]["message"]["content"]
             return _extract_json_payload(content)
         except urllib.error.HTTPError as exc:
