@@ -12,7 +12,7 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
-from .utils import MontageError, ensure_ffmpeg, probe_media
+from .utils import MontageError, ensure_ffmpeg, get_resource_roots, probe_media
 
 
 @dataclass
@@ -407,11 +407,19 @@ def detect_face_center(
     Определяет медианную относительную позицию центра лица (x, y в [0..1])
     на интервале [start, end] с помощью Haar cascade. Если лица нет — возвращает None.
     """
-    if not hasattr(cv2, "CascadeClassifier") or not hasattr(cv2, "data"):
+    if not hasattr(cv2, "CascadeClassifier"):
         return None
 
-    xml_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-    if not os.path.isfile(xml_path):
+    xml_name = "haarcascade_frontalface_default.xml"
+    xml_candidates: List[Path] = []
+    if hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
+        xml_candidates.append(Path(cv2.data.haarcascades) / xml_name)
+    for root in get_resource_roots():
+        xml_candidates.append(root / "cv2" / "data" / xml_name)
+        xml_candidates.append(root / xml_name)
+
+    xml_path = next((str(p) for p in xml_candidates if p.is_file()), None)
+    if not xml_path:
         return None
 
     detector = cv2.CascadeClassifier(xml_path)

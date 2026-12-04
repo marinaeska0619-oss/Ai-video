@@ -1,20 +1,55 @@
 #!/usr/bin/env python3
-"""CLI-интерфейс приложения «AI Montage» (режимы: assemble | highlights | clean | generate)."""
+"""CLI-интерфейс приложения «AI Montage» (режимы: assemble | highlights | clean | generate + интерактивное меню)."""
 
 from __future__ import annotations
 
 import argparse
+import multiprocessing
+import os
 import sys
-from typing import Optional, Sequence
+from pathlib import Path
+from typing import List, Optional, Sequence
 
 from aimontage.assemble import run_assemble
 from aimontage.clean import run_clean
 from aimontage.generate import run_generate
 from aimontage.highlights import run_highlights
-from aimontage.utils import MontageError, ensure_ffmpeg, log_error
+from aimontage.utils import MontageError, ensure_ffmpeg, log_error, log_info
 
 TRANSITION_CHOICES = ("fade", "dissolve", "slideleft", "circleopen", "zoomin", "random", "none")
 ASPECT_CHOICES = ("16:9", "9:16", "1:1", "4:5")
+
+
+def _configure_runtime_env() -> None:
+    """Настраивает UTF-8 вывод в консоли Windows и SSL-сертификаты для скомпилированного .exe."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+    # В замороженном PyInstaller .exe указываем путь к корневым сертификатам certifi для HTTPS/WSS
+    if getattr(sys, "frozen", False) and not os.environ.get("SSL_CERT_FILE"):
+        try:
+            import certifi
+
+            ca_path = certifi.where()
+            if ca_path and os.path.isfile(ca_path):
+                os.environ.setdefault("SSL_CERT_FILE", ca_path)
+                os.environ.setdefault("REQUESTS_CA_BUNDLE", ca_path)
+        except Exception:
+            pass
 
 
 def _add_common_output_args(parser: argparse.ArgumentParser, default_aspect: str = "16:9") -> None:
@@ -42,11 +77,17 @@ def _add_common_output_args(parser: argparse.ArgumentParser, default_aspect: str
 
 def build_parser() -> argparse.ArgumentParser:
     """Создаёт корневой парсер аргументов командной строки и четыре независимых режима."""
+    prog_name = Path(sys.executable).name if getattr(sys, "frozen", False) else "montage.py"
     parser = argparse.ArgumentParser(
-        prog="montage.py",
+        prog=prog_name,
         description="AI Montage — консольный ИИ-видеоредактор на базе FFmpeg.",
     )
-    subparsers = parser.add_subparsers(dest="command", required=True, metavar="РЕЖИМ")
+    parser.add_argument(
+        "--menu",
+        action="store_true",
+        help="Запустить пошаговое интерактивное меню в консоли",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=False, metavar="РЕЖИМ")
 
     # 1. Режим assemble — автосклейка
     p_asm = subparsers.add_parser("assemble", help="Автосклейка видео и фото с переходами и битами")
@@ -154,12 +195,125 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _prompt(label: str, default: str = "") -> str:
+    """Читает строку из консоли с очисткой кавычек (поддержка перетаскивания файлов в окно Windows)."""
+    suffix = f" [{default}]" if default else ""
+    raw = input(f"  {label}{suffix}: ").strip()
+    cleaned = raw.strip('"').strip("'").strip()
+    return cleaned if cleaned else default
+
+
+def _prompt_yes_no(label: str, default_yes: bool = True) -> bool:
+    """Читает ответ да/нет из консоли."""
+    hint = "Д/н" if default_yes else "д/Н"
+    ans = input(f"  {label} ({hint}): ").strip().lower()
+    if not ans:
+        return default_yes
+    return ans in ("y", "yes", "д", "да", "1", "+")
+
+
+def _build_interactive_argv() -> Optional[List[str]]:
+    """Интерактивный мастер выбора режима (при запуске .exe двойным кликом или с флагом --menu)."""
+    print("=" * 64)
+    print("  AI Montage — Консольный ИИ-видеоредактор")
+    print("=" * 64)
+    print("  Выберите режим работы:")
+    print("    1) assemble   — Автосклейка папки с видео и фото")
+    print("    2) highlights — Нарезка лучших моментов (Shorts / Reels)")
+    print("    3) clean      — Удаление пауз, слов-паразитов и субтитры")
+    print("    4) generate   — Генерация ролика по теме или сценарию")
+    print("    0) Выход / показать полную справку CLI")
+    print("-" * 64)
+
+    choice = input("  Ваш выбор [1-4, 0]: ").strip()
+    if choice == "1":
+        src = _prompt("Папка с видео/фото (можно перетащить сюда мышкой)")
+        if not src:
+            raise MontageError("Не указан путь к входной папке или файлу.")
+        out = _prompt("Выходной файл", "assembled.mp4")
+        music = _prompt("Музыкальный файл (Enter — без музыки)", "")
+        title = _prompt("Вступительный титр (Enter — пропустить)", "")
+        aspect = _prompt("Формат кадра (16:9 / 9:16 / 1:1 / 4:5)", "16:9")
+        cmd = ["assemble", src, "-o", out, "--smart", "--transition", "random", "--aspect", aspect]
+        if music:
+            cmd.extend(["--music", music, "--beat-sync"])
+        if title:
+            cmd.extend(["--title", title])
+        return cmd
+
+    if choice == "2":
+        src = _prompt("Путь к длинному видео (стрим / лекция / подкаст)")
+        if not src:
+            raise MontageError("Не указан путь к входному видео.")
+        out_dir = _prompt("Папка для сохранения клипов", "highlights_out")
+        count = _prompt("Сколько клипов нарезать", "3")
+        vertical = _prompt_yes_no("Сделать вертикальными 9:16 (под Shorts/Reels)?", True)
+        captions = _prompt_yes_no("Вшить динамические субтитры с подсветкой слова?", True)
+        keywords = _prompt("Ключевые слова через запятую (Enter — авто)", "")
+        cmd = ["highlights", src, "-o", out_dir, "--count", count, "--reel"]
+        if vertical:
+            cmd.append("--vertical")
+        if captions:
+            cmd.append("--captions")
+        if keywords:
+            cmd.extend(["--keywords", keywords])
+        return cmd
+
+    if choice == "3":
+        src = _prompt("Путь к видео с речью")
+        if not src:
+            raise MontageError("Не указан путь к входному видео.")
+        out = _prompt("Выходной файл", "cleaned.mp4")
+        fillers = _prompt_yes_no("Вырезать слова-паразиты (эээ, хм, эм, um, uh)?", True)
+        style = _prompt("Стиль субтитров (classic / shorts)", "classic")
+        cmd = ["clean", src, "-o", out, "--caption-style", style]
+        if fillers:
+            cmd.append("--remove-fillers")
+        return cmd
+
+    if choice == "4":
+        mode_src = _prompt("Введите тему ролика ИЛИ путь к .txt файлу сценария")
+        if not mode_src:
+            raise MontageError("Не указана тема или файл сценария.")
+        out = _prompt("Выходной файл", "generated.mp4")
+        aspect = _prompt("Формат кадра (9:16 / 16:9 / 1:1 / 4:5)", "9:16")
+        music = _prompt("Фоновая музыка (Enter — без музыки)", "")
+        if Path(mode_src).is_file():
+            cmd = ["generate", "--script", mode_src, "-o", out, "--aspect", aspect]
+        else:
+            scenes = _prompt("Количество сцен", "5")
+            cmd = ["generate", "--topic", mode_src, "--scenes", scenes, "-o", out, "--aspect", aspect]
+        if music:
+            cmd.extend(["--music", music])
+        return cmd
+
+    return None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Основная функция запуска CLI с перехватом прикладных ошибок."""
+    """Основная функция запуска CLI с перехватом прикладных ошибок и поддержкой интерактивного режима."""
+    _configure_runtime_env()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    is_frozen_double_click = getattr(sys, "frozen", False) and len(raw_argv) == 0 and sys.stdin.isatty()
+    use_menu = ("--menu" in raw_argv) or is_frozen_double_click
+
     parser = build_parser()
-    args = parser.parse_args(argv)
 
     try:
+        if use_menu:
+            built_argv = _build_interactive_argv()
+            if built_argv is None:
+                parser.print_help()
+                return 0
+            log_info(f"Запуск команды: {' '.join(built_argv)}")
+            args = parser.parse_args(built_argv)
+        else:
+            args = parser.parse_args(raw_argv)
+            if not args.command:
+                parser.print_help()
+                print("\nПодсказка: для пошагового меню запустите с флагом --menu")
+                return 2
+
         ensure_ffmpeg()
         if args.command == "assemble":
             run_assemble(args)
@@ -184,7 +338,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except KeyboardInterrupt:
         log_error("Работа прервана пользователем.")
         return 130
+    finally:
+        if is_frozen_double_click and sys.stdin.isatty():
+            try:
+                input("\nНажмите Enter для закрытия окна...")
+            except EOFError:
+                pass
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     sys.exit(main())

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
 import re
 import shutil
@@ -106,16 +107,49 @@ def resolve_dimensions(aspect: str, base_height: int) -> Tuple[int, int]:
     return w, h
 
 
+def get_resource_roots() -> List[Path]:
+    """Возвращает список базовых директорий для поиска встроенных ресурсов (PyInstaller .exe и исходники)."""
+    roots: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass))
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        roots.append(exe_dir)
+        roots.append(exe_dir / "_internal")
+    roots.append(Path(__file__).resolve().parent.parent)
+    return roots
+
+
+def _find_bundled_tool(tool_name: str) -> Optional[str]:
+    """Ищет исполняемый файл (ffmpeg/ffprobe) во встроенных папках сборки или проекта."""
+    exe_names = [f"{tool_name}.exe", tool_name] if os.name == "nt" else [tool_name]
+    for root in get_resource_roots():
+        for subdir in (root / "bin", root):
+            for name in exe_names:
+                candidate = subdir / name
+                if candidate.is_file():
+                    return str(candidate.resolve())
+    return shutil.which(tool_name)
+
+
 @lru_cache(maxsize=1)
 def ensure_ffmpeg() -> Tuple[str, str]:
-    """Проверяет наличие ffmpeg и ffprobe в PATH и возвращает пути к ним."""
-    ffmpeg_bin = shutil.which("ffmpeg")
-    ffprobe_bin = shutil.which("ffprobe")
+    """Проверяет наличие ffmpeg и ffprobe (внутри .exe, в папке bin/ или в PATH) и возвращает пути к ним."""
+    env_ffmpeg = os.environ.get("AIMONTAGE_FFMPEG", "").strip()
+    env_ffprobe = os.environ.get("AIMONTAGE_FFPROBE", "").strip()
+    ffmpeg_bin = env_ffmpeg if (env_ffmpeg and Path(env_ffmpeg).is_file()) else _find_bundled_tool("ffmpeg")
+    ffprobe_bin = env_ffprobe if (env_ffprobe and Path(env_ffprobe).is_file()) else _find_bundled_tool("ffprobe")
     if not ffmpeg_bin or not ffprobe_bin:
         raise MontageError(
-            "Не найдены утилиты ffmpeg/ffprobe в системном PATH. "
-            "Установите FFmpeg (например: sudo apt install ffmpeg или brew install ffmpeg)."
+            "Не найдены утилиты ffmpeg/ffprobe (ни в папке bin/, ни в системном PATH).\n"
+            "Запустите: python build_exe.py --prepare-only (на Windows скачает FFmpeg автоматически)\n"
+            "или установите FFmpeg вручную (winget install Gyan.FFmpeg / apt install ffmpeg / brew install ffmpeg)."
         )
+    bin_dir = str(Path(ffmpeg_bin).resolve().parent)
+    cur_path = os.environ.get("PATH", "")
+    if bin_dir not in cur_path.split(os.pathsep):
+        os.environ["PATH"] = f"{bin_dir}{os.pathsep}{cur_path}" if cur_path else bin_dir
     return ffmpeg_bin, ffprobe_bin
 
 
@@ -137,21 +171,33 @@ def get_filter_script_flag() -> str:
 
 @lru_cache(maxsize=1)
 def find_font_bold() -> Tuple[str, str]:
-    """Ищет шрифт DejaVu Sans Bold с поддержкой кириллицы и возвращает (путь_к_файлу, папка_шрифтов)."""
+    """Ищет жирный шрифт с поддержкой кириллицы (DejaVu Sans Bold / Arial Bold) и возвращает (путь, папка)."""
+    for root in get_resource_roots():
+        for rel in ("fonts/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf"):
+            bundled = root / rel
+            if bundled.is_file():
+                resolved = bundled.resolve()
+                return str(resolved), str(resolved.parent)
+
+    win_dir = Path(os.environ.get("WINDIR", "C:/Windows"))
     candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/local/share/fonts/DejaVuSans-Bold.ttf",
-        "/Library/Fonts/DejaVuSans-Bold.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "C:/Windows/Fonts/DejaVuSans-Bold.ttf",
-        "C:/Windows/Fonts/arialbd.ttf",
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"),
+        Path("/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"),
+        Path("/usr/local/share/fonts/DejaVuSans-Bold.ttf"),
+        Path("/Library/Fonts/DejaVuSans-Bold.ttf"),
+        Path("/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+        win_dir / "Fonts" / "DejaVuSans-Bold.ttf",
+        win_dir / "Fonts" / "arialbd.ttf",
+        win_dir / "Fonts" / "segoeuib.ttf",
+        win_dir / "Fonts" / "tahomabd.ttf",
+        win_dir / "Fonts" / "calibrib.ttf",
+        Path("C:/Windows/Fonts/arialbd.ttf"),
     ]
-    for c in candidates:
-        p = Path(c)
+    for p in candidates:
         if p.is_file():
-            return str(p.resolve()), str(p.resolve().parent)
+            resolved = p.resolve()
+            return str(resolved), str(resolved.parent)
 
     fc_match = shutil.which("fc-match")
     if fc_match:
@@ -166,7 +212,21 @@ def find_font_bold() -> Tuple[str, str]:
             p = Path(matched).resolve()
             return str(p), str(p.parent)
 
-    raise MontageError("Не найден шрифт DejaVuSans-Bold.ttf для отображения кириллицы.")
+    raise MontageError("Не найден шрифт с поддержкой кириллицы (DejaVuSans-Bold.ttf или Arial Bold).")
+
+
+def get_ass_font_family(font_path: str) -> str:
+    """Определяет имя семейства шрифта для ASS-стиля по имени файла шрифта."""
+    low = Path(font_path).name.lower()
+    if "dejavu" in low:
+        return "DejaVu Sans"
+    if "segoe" in low:
+        return "Segoe UI"
+    if "tahoma" in low:
+        return "Tahoma"
+    if "calibri" in low:
+        return "Calibri"
+    return "Arial"
 
 
 def escape_filter_path(path: str | Path) -> str:
@@ -847,6 +907,7 @@ def write_ass(words: Sequence[WordTiming], ass_path: Path, width: int, height: i
         groups = _group_words(words, max_words=8, max_chars=46)
 
     margin_lr = int(round(width * 0.06))
+    font_family = get_ass_font_family(find_font_bold()[0])
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -857,7 +918,7 @@ def write_ass(words: Sequence[WordTiming], ass_path: Path, width: int, height: i
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,DejaVu Sans,{fontsize},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
+        f"Style: Default,{font_family},{fontsize},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,"
         f"-1,0,0,0,100,100,0,0,1,{outline},1,{alignment},{margin_lr},{margin_lr},{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"

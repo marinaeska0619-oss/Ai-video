@@ -2,10 +2,16 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.venv_build/
 venv/
 env/
 .cache/
+build/
+dist/
+bin/
+fonts/
+*.spec
+*.zip
 demo/workspace/
 Unselected files/
 .DS_Store
-*.zip

@@ -4,7 +4,41 @@
 
 ---
 
-## Установка
+## Быстрый запуск на Windows и автосборка в `.exe`
+
+Если у вас Windows 10/11, достаточно установить **Python 3.10+** с [python.org](https://www.python.org/downloads/) (при установке отметьте галочку **`Add python.exe to PATH`**). Устанавливать FFmpeg вручную не нужно — скрипты скачают портативный FFmpeg автоматически.
+
+### Вариант 1. Мгновенный запуск без сборки `.exe`
+Дважды кликните по файлу **`run_windows.bat`**. При первом старте он сам:
+1. Создаст виртуальное окружение `.venv` и установит все библиотеки;
+2. Автоматически скачает портативные `ffmpeg.exe` и `ffprobe.exe` в папку `bin\`;
+3. Откроет **пошаговое интерактивное меню** на русском языке (в него можно просто перетаскивать видео и папки мышкой).
+
+### Вариант 2. Автобилдер автономного `montage.exe`
+Чтобы собрать полноценную переносимую программу **`.exe`** (которая работает вообще без установленного Python и FFmpeg на других ПК):
+
+1. Дважды кликните по **`build_exe.bat`** (или запустите в терминале `python build_exe.py`).
+2. Автобилдер создаст чистое окружение `.venv_build`, скачает портативный `ffmpeg.exe` + `ffprobe.exe`, кириллический шрифт `DejaVuSans-Bold.ttf`, упакует модели VAD, каскады лиц OpenCV и SSL-сертификаты через PyInstaller.
+3. По завершении вы получите:
+   - **`dist\montage\montage.exe`** — готовый исполняемый файл с мгновенным стартом (плюс ярлык `Запустить_AI_Montage.bat` и памятку команд);
+   - **`dist\AI-Montage-windows-amd64.zip`** — готовый портативный архив для переноса на любой ПК.
+
+Если нужен **один монолитный `.exe`-файл** (всё внутри одного файла `dist\montage.exe`):
+```bat
+build_exe.bat --onefile
+```
+
+Запуск собранного `.exe`:
+- **Двойной клик по `montage.exe`** — открывает пошаговое интерактивное меню выбора режима (`1..4`).
+- **Через командную строку / PowerShell** — все подкоманды работают напрямую:
+  ```powershell
+  .\dist\montage\montage.exe assemble .\clips -o promo.mp4 --smart --transition random
+  .\dist\montage\montage.exe clean video.mp4 -o clean.mp4 --remove-fillers
+  ```
+
+---
+
+## Классическая установка (Linux / macOS / Windows из терминала)
 
 ### 1. Системные зависимости (FFmpeg и шрифт DejaVu Sans Bold)
 
@@ -49,7 +83,10 @@ export OPENAI_MODEL="gpt-4o-mini"                   # необязательно
 
 ```text
 ai_montage/
-  montage.py             — единая точка входа CLI (assemble | highlights | clean | generate)
+  montage.py             — единая точка входа CLI + пошаговое меню (--menu)
+  build_exe.py           — кроссплатформенный автобилдер автономного .exe (PyInstaller + FFmpeg)
+  build_exe.bat          — сборка montage.exe на Windows в один клик
+  run_windows.bat        — быстрый запуск на Windows в один клик (автоустановка venv + FFmpeg)
   aimontage/
     utils.py             — обёртки FFmpeg/ffprobe, нормализация клипов, переходы, титры, SRT/ASS
     speech.py            — transcribe() с кэшем по SHA-256 файла, tts() с повторами и пунктуацией
